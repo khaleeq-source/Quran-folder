@@ -7,8 +7,12 @@ const AUDIO_DB_NAME = "almulk_recordings";
 const AUDIO_DB_STORE = "recordings";
 const QURAN_API = "https://api.quran.com/api/v4";
 const AUDIO_BASE = "https://verses.quran.com/Alafasy/mp3/";
+const ADMIN_EMAIL = "badmuskhaleedidowu@gmail.com";
+const ADMIN_PASSWORD_HASH = "b546020ded43db2474c8b12f9019abb330b7d17ccce13ade90739c93397b9166"; // demo only
 
 let currentUser = null;
+let adminReviewAttempt = null;
+let adminRecordingUrl = null;
 let selectedSection = null;
 let currentAttempt = null;
 let sectionVerses = [];
@@ -22,7 +26,6 @@ let timerInterval = null;
 let elapsedSeconds = 0;
 let referenceAudioQueue = [];
 let referenceAudioIndex = 0;
-let verseRatings = Array(10).fill(null);
 
 const sections = [
   { start: 1, end: 10, label: "Verses 1–10" },
@@ -54,23 +57,33 @@ function setView(name) {
   window.scrollTo({ top: 0, behavior: "smooth" });
   if (name === "dashboard") renderDashboard();
   if (name === "history") renderHistory();
+  if (name === "admin") renderAdmin();
 }
 document.addEventListener("click", event => {
   const button = event.target.closest("[data-view]");
   if (!button) return;
   const destination = button.dataset.view;
-  if (["dashboard", "history", "test", "result"].includes(destination) && !currentUser) {
+  if (["dashboard", "history", "test", "result", "admin"].includes(destination) && !currentUser) {
     showToast("Please log in first."); setView("login"); return;
+  }
+  if (destination === "admin" && currentUser?.role !== "admin") {
+    showToast("Administrator access only."); return;
+  }
+  if (currentUser?.role === "admin" && ["dashboard", "history", "test", "result"].includes(destination)) {
+    showToast("Student pages are not available in the admin account."); return;
   }
   setView(destination);
 });
 
 function refreshHeader() {
-  $("dashboard-nav").hidden = !currentUser;
-  $("history-nav").hidden = !currentUser;
+  const isAdmin = currentUser?.role === "admin";
+  $("dashboard-nav").hidden = !currentUser || isAdmin;
+  $("history-nav").hidden = !currentUser || isAdmin;
+  $("admin-nav").hidden = !isAdmin;
   const actions = $("header-actions");
   if (currentUser) {
-    actions.innerHTML = `<span class="user-greeting">Hi, ${escapeHtml(currentUser.name.split(" ")[0])}</span><button class="btn btn-ghost" id="logout-button">Log out</button>`;
+    const greeting = isAdmin ? "Administrator" : currentUser.name.split(" ")[0];
+    actions.innerHTML = `<span class="user-greeting">Hi, ${escapeHtml(greeting)}</span><button class="btn btn-ghost" id="logout-button">Log out</button>`;
     $("logout-button").addEventListener("click", logout);
   } else {
     actions.innerHTML = `<button class="btn btn-ghost" data-view="login">Log in</button><button class="btn btn-gold btn-small" data-view="register">Create account</button>`;
@@ -93,6 +106,7 @@ $("register-form").addEventListener("submit", async event => {
   const email = $("register-email").value.trim().toLowerCase();
   const password = $("register-password").value;
   if (name.length < 2) return showToast("Please enter your full name.");
+  if (email === ADMIN_EMAIL) return showToast("This email is reserved for the administrator.");
   const users = readStore(STORAGE_USERS, readStore("almulk_demo_users", []));
   if (users.some(user => user.email === email)) return showToast("An account with this email already exists.");
   users.push({ name, email, passwordHash: await hashPassword(password) });
@@ -105,10 +119,24 @@ $("register-form").addEventListener("submit", async event => {
 $("login-form").addEventListener("submit", async event => {
   event.preventDefault();
   const email = $("login-email").value.trim().toLowerCase();
-  const passwordHash = await hashPassword($("login-password").value);
-  const user = readStore(STORAGE_USERS, readStore("almulk_demo_users", [])).find(item => item.email === email && (item.passwordHash === passwordHash || item.password === $("login-password").value));
+  const password = $("login-password").value;
+  let passwordHash = null;
+  try {
+    passwordHash = await hashPassword(password);
+  } catch (error) {
+    // The browser may block Web Crypto when this page is opened as a local file.
+  }
+  const adminPasswordMatches =
+    email === ADMIN_EMAIL &&
+    (passwordHash === ADMIN_PASSWORD_HASH || password === "Khaalid@123");
+  if (adminPasswordMatches) {
+    currentUser = { name: "Administrator", email: ADMIN_EMAIL, role: "admin" };
+    sessionStorage.setItem(STORAGE_SESSION, email);
+    refreshHeader(); $("login-form").reset(); showToast("Administrator signed in."); setView("admin"); return;
+  }
+  const user = readStore(STORAGE_USERS, readStore("almulk_demo_users", [])).find(item => item.email === email && (item.passwordHash === passwordHash || item.password === password));
   if (!user) return showToast("Email or password is incorrect.");
-  currentUser = { name: user.name, email: user.email };
+  currentUser = { name: user.name, email: user.email, role: "student" };
   sessionStorage.setItem(STORAGE_SESSION, email);
   refreshHeader(); $("login-form").reset(); showToast("You are now logged in."); setView("dashboard");
 });
@@ -118,18 +146,12 @@ function logout() {
   showToast("You have logged out."); setView("home");
 }
 function renderDashboard() {
-  if (!currentUser) return;
+  if (!currentUser || currentUser.role === "admin") return;
   const tests = getUserTests();
   $("student-name").textContent = currentUser.name.split(" ")[0];
   $("student-avatar").textContent = currentUser.name.trim().charAt(0).toUpperCase();
   $("stat-tests").textContent = tests.length;
   $("stat-last").textContent = tests.length ? new Date(tests[0].createdAt).toLocaleDateString() : "—";
-  const gradedTests = tests.filter(test => Number.isFinite(Number(test.percentage)));
-  const average = gradedTests.length
-    ? Math.round(gradedTests.reduce((sum, test) => sum + Number(test.percentage), 0) / gradedTests.length)
-    : null;
-  const averageElement = $("stat-avg");
-  if (averageElement) averageElement.textContent = average === null ? "—" : `${average}%`;
   renderTestList($("dashboard-recent"), tests.slice(0, 3));
 }
 function openAudioDatabase() {
@@ -169,7 +191,7 @@ function renderTestList(container, tests) {
       <div><strong>${escapeHtml(test.section)}</strong><small>${new Date(test.createdAt).toLocaleString()} · ${Math.floor(test.duration / 60)}m ${test.duration % 60}s recording</small>
       <div class="history-audio-actions"><button class="text-button" data-recording-action="play" data-attempt-id="${escapeHtml(test.id)}">Play recording</button><button class="text-button" data-recording-action="download" data-attempt-id="${escapeHtml(test.id)}">Download</button></div>
       <audio class="history-audio" controls hidden></audio></div>
-      <span class="history-status">${escapeHtml(test.status || "Submitted · review pending")}</span>
+      <span class="history-status">${typeof test.percentage === "number" ? `${test.score}/100 (${test.percentage}%) · ${escapeHtml(test.grade || "Graded")}` : escapeHtml(test.status || "Submitted · review pending")}</span>
     </article>`).join("");
 }
 function renderHistory() { renderTestList($("full-history"), getUserTests()); }
@@ -278,9 +300,7 @@ $("submit-test").addEventListener("click", async () => {
   const attempt = {
     id: crypto.randomUUID?.() || String(Date.now()), email: currentUser.email,
     section: selectedSection.label, startVerse: selectedSection.start, endVerse: selectedSection.end,
-    duration: elapsedSeconds, createdAt: Date.now(),
-    score: null, maxScore: 100, percentage: null, grade: null, ratings: [],
-    status: "Submitted · pending self-grade"
+    duration: elapsedSeconds, createdAt: Date.now(), status: "Submitted · awaiting qualified review"
   };
   const tests = readStore(STORAGE_TESTS, []); tests.push(attempt); writeStore(STORAGE_TESTS, tests);
   try { await saveAttemptRecording(attempt.id, recordingBlob); }
@@ -289,124 +309,26 @@ $("submit-test").addEventListener("click", async () => {
   $("result-range").textContent = selectedSection.label;
   $("result-date").textContent = new Date(attempt.createdAt).toLocaleString();
   $("result-duration").textContent = `${Math.floor(elapsedSeconds / 60)}m ${elapsedSeconds % 60}s`;
+  renderStudentScore(attempt);
   renderReviewVerses();
   setView("result");
 });
 
-const VERSE_POINTS = Object.freeze({
-  accurate: 10,
-  minor: 5,
-  missed: 0
-});
-
-function computeScoreFromRatings(ratings) {
-  const score = ratings.reduce((total, rating) => total + (rating ? VERSE_POINTS[rating] : 0), 0);
-  const maxScore = ratings.length * 10;
-  const percentage = maxScore ? Math.round((score / maxScore) * 100) : 0;
-  let grade = "Needs practice";
-  if (percentage >= 90) grade = "Excellent";
-  else if (percentage >= 70) grade = "Good";
-  else if (percentage >= 50) grade = "Fair";
-  return { score, maxScore, percentage, grade };
+function renderStudentScore(attempt) {
+  const graded = typeof attempt?.percentage === "number";
+  $("student-score-text").textContent = graded ? `Your score: ${attempt.score} / 100 (${attempt.percentage}%)` : "Your score: Awaiting admin review";
+  $("student-grade-badge").textContent = graded ? (attempt.grade || "Graded") : "Pending review";
+  $("student-score-note").textContent = graded
+    ? "Your administrator has saved your manual verse-by-verse assessment."
+    : "Your score will appear here as soon as the administrator saves your verse-by-verse marks.";
 }
-
-function updateGradingSummaryUI() {
-  const completed = verseRatings.filter(rating => rating !== null).length;
-  const result = computeScoreFromRatings(verseRatings);
-  const scoreText = $("live-score-text");
-  const gradeBadge = $("live-grade-badge");
-  const saveButton = $("save-grade-button");
-  if (scoreText) scoreText.textContent = `Score: ${result.score} / ${result.maxScore} (${result.percentage}%)`;
-  if (gradeBadge) gradeBadge.textContent = completed === 10 ? result.grade : `${completed}/10 graded`;
-  if (saveButton) saveButton.disabled = completed !== 10;
-}
-
 function renderReviewVerses() {
-  verseRatings = Array(10).fill(null);
   $("review-verses").innerHTML = sectionVerses.map((verse, index) => `
-    <div class="review-verse" data-verse-index="${index}">
-      <span>${selectedSection.start + index}</span>
-      <p lang="ar" dir="rtl">${escapeHtml(verse.text_uthmani)}</p>
-      <div class="verse-grade-actions" role="group" aria-label="Grade verse ${selectedSection.start + index}">
-        <button type="button" class="btn btn-small" data-grade-index="${index}" data-rating="accurate" aria-pressed="false">Accurate · 10</button>
-        <button type="button" class="btn btn-small" data-grade-index="${index}" data-rating="minor" aria-pressed="false">Minor mistake · 5</button>
-        <button type="button" class="btn btn-small" data-grade-index="${index}" data-rating="missed" aria-pressed="false">Missed · 0</button>
-        <button type="button" class="text-button" data-play-verse="${index}">Play verse</button>
-      </div>
-    </div>`).join("");
-
-  let summary = $("grading-summary");
-  if (!summary) {
-    summary = document.createElement("div");
-    summary.id = "grading-summary";
-    summary.className = "grading-summary";
-    summary.innerHTML = `
-      <div>
-        <strong id="live-score-text">Score: 0 / 100 (0%)</strong>
-        <span id="live-grade-badge" class="history-status">0/10 graded</span>
-      </div>
-      <button type="button" class="btn btn-gold btn-small" id="save-grade-button" disabled>Save Grade</button>`;
-    $("review-verses").insertAdjacentElement("afterend", summary);
-  }
-  updateGradingSummaryUI();
-
+    <div class="review-verse"><span>${selectedSection.start + index}</span><p lang="ar" dir="rtl">${escapeHtml(verse.text_uthmani)}</p></div>`).join("");
   referenceAudioQueue = Array.from({ length: 10 }, (_, index) => selectedSection.start + index);
   referenceAudioIndex = 0;
   $("reference-track-label").textContent = `Ready · Verses ${selectedSection.start}–${selectedSection.end}`;
 }
-
-// Event delegation supports the verse cards generated above.
-$("review-verses").addEventListener("click", event => {
-  const gradeButton = event.target.closest("[data-grade-index]");
-  if (gradeButton) {
-    const index = Number(gradeButton.dataset.gradeIndex);
-    const rating = gradeButton.dataset.rating;
-    if (!Number.isInteger(index) || index < 0 || index >= 10 || !Object.hasOwn(VERSE_POINTS, rating)) return;
-    verseRatings[index] = rating;
-    const card = gradeButton.closest(".review-verse");
-    card.querySelectorAll("[data-grade-index]").forEach(button => {
-      const active = button === gradeButton;
-      button.classList.toggle("active", active);
-      button.setAttribute("aria-pressed", active ? "true" : "false");
-    });
-    updateGradingSummaryUI();
-    return;
-  }
-
-  const playButton = event.target.closest("[data-play-verse]");
-  if (playButton) playReferenceTrack(Number(playButton.dataset.playVerse));
-});
-
-document.addEventListener("click", event => {
-  const saveButton = event.target.closest("#save-grade-button");
-  if (!saveButton) return;
-  if (!currentAttempt || verseRatings.length !== 10 || verseRatings.some(rating => rating === null)) {
-    showToast("Please grade all 10 verses before saving.");
-    return;
-  }
-
-  const result = computeScoreFromRatings(verseRatings);
-  const tests = readStore(STORAGE_TESTS, []);
-  const attemptIndex = tests.findIndex(test => test.id === currentAttempt.id);
-  if (attemptIndex < 0) {
-    showToast("Could not find this test attempt. Please refresh and try again.");
-    return;
-  }
-
-  tests[attemptIndex] = {
-    ...tests[attemptIndex],
-    ...result,
-    ratings: [...verseRatings],
-    status: "Graded"
-  };
-  writeStore(STORAGE_TESTS, tests);
-  currentAttempt = tests[attemptIndex];
-  saveButton.disabled = true;
-  saveButton.textContent = "Grade Saved";
-  showToast(`Grade saved: ${result.score}/100 · ${result.grade}`);
-  renderDashboard();
-  renderHistory();
-});
 function stopReferenceAudio() {
   const audio = $("reference-audio");
   if (audio) { audio.pause(); audio.removeAttribute("src"); audio.load(); }
@@ -421,7 +343,6 @@ function playReferenceTrack(index = 0) {
   $("reference-track-label").textContent = `Playing verse ${verse} of 30 · ${referenceAudioIndex + 1}/10`;
   audio.play().catch(() => showToast("Reference audio could not play. Check your internet connection."));
 }
-
 $("play-full-section").addEventListener("click", () => playReferenceTrack(0));
 $("stop-full-section").addEventListener("click", () => {
   $("reference-audio").pause(); $("reference-track-label").textContent = "Playback paused";
@@ -458,10 +379,90 @@ document.addEventListener("click", async event => {
   } catch { showToast("Could not open the saved recording in this browser."); }
 });
 
+function renderAdmin() {
+  if (currentUser?.role !== "admin") return;
+  const tests = readStore(STORAGE_TESTS, []).slice().sort((a,b) => b.createdAt - a.createdAt);
+  const container = $("admin-submissions");
+  if (!tests.length) {
+    container.innerHTML = `<div class="empty-state">No student submissions yet. Submissions from this browser will appear here.</div>`;
+    return;
+  }
+  container.innerHTML = tests.map(test => `
+    <article class="history-item">
+      <div><strong>${escapeHtml(test.section || "Surah Al-Mulk")}</strong>
+      <small>${escapeHtml(test.email)} · ${new Date(test.createdAt).toLocaleString()}</small>
+      <small>${Math.floor((test.duration || 0)/60)}m ${(test.duration || 0)%60}s recording</small></div>
+      <div><span class="history-status">${typeof test.percentage === "number" ? `${test.score}/100 · ${escapeHtml(test.grade || "Graded")}` : "Awaiting review"}</span>
+      <button class="text-button" type="button" data-admin-review="${escapeHtml(test.id)}">Review / grade</button></div>
+    </article>`).join("");
+}
+async function openAdminAttempt(id) {
+  if (currentUser?.role !== "admin") return;
+  const attempt = readStore(STORAGE_TESTS, []).find(item => item.id === id);
+  if (!attempt) return showToast("That submission could not be found.");
+  adminReviewAttempt = attempt;
+  $("admin-review-title").textContent = `${attempt.section} · ${attempt.email}`;
+  $("admin-review-meta").textContent = new Date(attempt.createdAt).toLocaleString() + " · Listen to the recording, then mark each verse from 0 to 10.";
+  const saved = Array.isArray(attempt.ratings) && attempt.ratings.length === 10 ? attempt.ratings : Array(10).fill("");
+  $("admin-verse-grades").innerHTML = Array.from({length:10}, (_,i) => `
+    <div class="admin-grade-row"><label for="admin-verse-${i}">Verse ${Number(attempt.startVerse || 1)+i}</label>
+    <input id="admin-verse-${i}" class="admin-verse-score" type="number" min="0" max="10" step="1" inputmode="numeric" value="${saved[i] === "" ? "" : Number(saved[i])}"></div>`).join("");
+  $("admin-save-grade").disabled = false;
+  updateAdminLiveScore();
+  document.querySelectorAll(".admin-verse-score").forEach(input => input.addEventListener("input", updateAdminLiveScore));
+  const player = $("admin-recording-player");
+  if (adminRecordingUrl) URL.revokeObjectURL(adminRecordingUrl);
+  player.hidden = true; player.removeAttribute("src");
+  try {
+    const blob = await getAttemptRecording(id);
+    if (blob) { adminRecordingUrl = URL.createObjectURL(blob); player.src = adminRecordingUrl; player.hidden = false; }
+    else showToast("Recording not found in this browser. Attempt details are still available.");
+  } catch { showToast("Could not load the recording from this browser."); }
+}
+function updateAdminLiveScore() {
+  const inputs = [...document.querySelectorAll(".admin-verse-score")];
+  if (inputs.length !== 10) return;
+  let total = 0, complete = true;
+  inputs.forEach(input => {
+    if (input.value.trim() === "") { complete = false; return; }
+    const value = Number(input.value);
+    if (!Number.isInteger(value) || value < 0 || value > 10) { complete = false; return; }
+    total += value;
+  });
+  $("admin-live-score").textContent = `Score: ${total} / 100${complete ? ` (${total}%)` : " · complete all 10 marks"}`;
+}
+$("admin-submissions").addEventListener("click", event => {
+  const button = event.target.closest("[data-admin-review]");
+  if (button) openAdminAttempt(button.dataset.adminReview);
+});
+$("admin-save-grade").addEventListener("click", () => {
+  if (currentUser?.role !== "admin" || !adminReviewAttempt) return;
+  const inputs = [...document.querySelectorAll(".admin-verse-score")];
+  if (inputs.length !== 10 || inputs.some(input => input.value.trim() === "" || !Number.isInteger(Number(input.value)) || Number(input.value) < 0 || Number(input.value) > 10))
+    return showToast("Enter a whole-number score from 0 to 10 for all ten verses.");
+  const ratings = inputs.map(input => Number(input.value));
+  const score = ratings.reduce((sum,value) => sum+value,0);
+  const grade = score >= 90 ? "A · Mastered" : score >= 75 ? "B · Strong" : score >= 60 ? "C · Needs Revision" : "D · Re-practice Section";
+  const tests = readStore(STORAGE_TESTS, []);
+  const index = tests.findIndex(item => item.id === adminReviewAttempt.id);
+  if (index < 0) return showToast("Submission no longer exists.");
+  tests[index] = {...tests[index], ratings, score, maxScore:100, percentage:score, grade, status:"Graded · visible to student", gradedAt:Date.now()};
+  writeStore(STORAGE_TESTS, tests);
+  adminReviewAttempt = tests[index];
+  renderAdmin();
+  $("admin-review-meta").textContent = "Grades saved and visible to the student.";
+  showToast("Grades saved. The student can now see the score.");
+});
+$("admin-submissions").addEventListener("click", event => {
+  const button = event.target.closest("[data-admin-review]");
+  if (button) openAdminAttempt(button.dataset.adminReview);
+});
+
 function restoreSession() {
   const email = sessionStorage.getItem(STORAGE_SESSION) || sessionStorage.getItem("almulk_demo_session");
   if (!email) return;
   const user = readStore(STORAGE_USERS, readStore("almulk_demo_users", [])).find(item => item.email === email);
-  if (user) currentUser = { name: user.name, email: user.email };
+  if (email.toLowerCase() === ADMIN_EMAIL) currentUser = { name: "Administrator", email: ADMIN_EMAIL, role: "admin" };
+  else if (user) currentUser = { name: user.name, email: user.email, role: "student" };
 }
 restoreSession(); refreshHeader();

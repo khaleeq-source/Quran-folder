@@ -9,6 +9,15 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
+  <style>
+    .admin-layout{display:grid;grid-template-columns:minmax(260px,.9fr) minmax(320px,1.1fr);gap:22px;align-items:start}
+    .admin-verse-grades{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:18px 0}
+    .admin-grade-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px;border:1px solid rgba(7,63,50,.14);border-radius:12px}
+    .admin-grade-row label{font-weight:600}.admin-grade-row input{width:76px;padding:9px;border:1px solid #c9d5ce;border-radius:8px;font:inherit}
+    #admin-recording-player{width:100%;margin:12px 0}
+    @media(max-width:760px){.admin-layout{grid-template-columns:1fr}.admin-verse-grades{grid-template-columns:1fr}}
+  </style>
+
 </head>
 <body>
   <div class="app-shell">
@@ -21,6 +30,7 @@
         <button class="nav-link active" data-view="home">Home</button>
         <button class="nav-link" data-view="dashboard" id="dashboard-nav" hidden>Dashboard</button>
         <button class="nav-link" data-view="history" id="history-nav" hidden>My history</button>
+        <button class="nav-link" data-view="admin" id="admin-nav" hidden>Admin</button>
       </nav>
       <div class="header-actions" id="header-actions">
         <button class="btn btn-ghost" data-view="login">Log in</button>
@@ -131,17 +141,32 @@
         <div class="result-header"><div class="result-check">✓</div><span class="eyebrow dark-eyebrow">ATTEMPT SAVED</span><h2>Your recording has been submitted.</h2><p class="muted">Your attempt is saved in this prototype. An accurate recitation and Tajweed grading service has not yet been connected.</p></div>
         <div class="result-card"><div><span class="eyebrow dark-eyebrow">TEST SECTION</span><h3 id="result-range">Verses —</h3><p id="result-date" class="muted"></p><p class="muted">Recording duration: <strong id="result-duration">—</strong></p></div><div class="pending-score"><strong>Review needed</strong><span>No automatic score has been generated</span></div></div>
         <div class="review-card"><span class="eyebrow dark-eyebrow">REVIEW & REVISE</span><h3>Listen to the complete reference recitation</h3><p class="muted">Mishary Rashid Alafasy · The ten verses play in order, one after another.</p><div class="reference-controls"><button class="btn btn-primary" id="play-full-section">▶ Play all 10 verses</button><button class="btn btn-outline" id="stop-full-section">Pause</button><span id="reference-track-label" class="track-label">Ready to play</span></div><div id="review-verses" class="review-verses"></div>
-          <section id="grading-panel" class="grading-panel">
-            <div id="grading-summary" class="grading-summary">
-              <div>
-                <strong id="live-score-text">Score: 0 / 100 (0%)</strong>
-                <span id="live-grade-badge" class="history-status">Ungraded</span>
-              </div>
-              <button type="button" class="btn btn-gold btn-small" id="save-grade-button" disabled>Save Score</button>
+          <section id="student-score-panel" class="grading-panel">
+            <div class="grading-summary">
+              <div><strong id="student-score-text">Your score: Awaiting admin review</strong>
+                <span id="student-grade-badge" class="history-status">Pending review</span></div>
             </div>
+            <p class="muted" id="student-score-note">Your score will appear here as soon as the administrator saves your verse-by-verse marks.</p>
           </section>
           <div class="download-row"><button class="text-button" id="download-recording">↓ Download my recording</button><small>Your recording is available to download during this page session.</small></div></div>
         <div class="result-actions"><button class="btn btn-primary" data-view="history">View test history</button><button class="btn btn-outline" data-view="dashboard">Back to dashboard</button></div>
+      </section>
+
+      <section class="view page-view" id="view-admin">
+        <div class="page-heading"><div><span class="eyebrow dark-eyebrow">ADMINISTRATION</span><h2>Assessment review</h2><p class="muted">Listen to submitted recitations and grade each of the ten verses from 0 to 10.</p></div></div>
+        <div class="admin-layout">
+          <section class="review-card"><span class="eyebrow dark-eyebrow">SUBMITTED ATTEMPTS</span><h3>Student submissions</h3>
+            <div id="admin-submissions" class="history-list"><div class="empty-state">No submissions yet.</div></div>
+          </section>
+          <section class="review-card"><span class="eyebrow dark-eyebrow">MANUAL GRADING</span><h3 id="admin-review-title">Choose a student submission</h3>
+            <p class="muted" id="admin-review-meta">Select an attempt from the list to listen and grade it.</p>
+            <audio id="admin-recording-player" controls hidden></audio>
+            <div id="admin-verse-grades" class="admin-verse-grades"></div>
+            <div class="grading-summary"><strong id="admin-live-score">Score: — / 100</strong>
+              <button class="btn btn-gold btn-small" id="admin-save-grade" type="button" disabled>Save grades</button></div>
+            <p class="muted">Give each verse a whole-number mark from 0 to 10. The total is calculated out of 100.</p>
+          </section>
+        </div>
       </section>
 
       <section class="view page-view" id="view-history">
