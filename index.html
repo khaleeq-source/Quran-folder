@@ -108,6 +108,13 @@
 
       <section class="view page-view" id="view-dashboard">
         <div class="page-heading"><div><span class="eyebrow dark-eyebrow">YOUR PERSONAL SPACE</span><h2>Assalamu alaikum, <em id="student-name">Student</em></h2><p class="muted">Ready to revise and test your memorization?</p></div><div class="avatar" id="student-avatar">S</div></div>
+        <section class="review-card student-notifications-card">
+          <span class="eyebrow dark-eyebrow">UPDATES</span>
+          <h3>My notifications</h3>
+          <div id="student-notifications" class="history-list">
+          <div class="empty-state">You have no notifications yet.</div>
+        </div>
+        </section>
         <div class="dashboard-grid">
           <div class="main-column">
             <article class="start-card">
@@ -154,6 +161,13 @@
 
       <section class="view page-view" id="view-admin">
         <div class="page-heading"><div><span class="eyebrow dark-eyebrow">ADMINISTRATION</span><h2>Assessment review</h2><p class="muted">Listen to submitted recitations and grade each of the ten verses from 0 to 10.</p></div></div>
+        <section class="review-card admin-notifications-card">
+          <span class="eyebrow dark-eyebrow">NEW ACTIVITY</span>
+        <h3>Notifications</h3>
+        <div id="admin-notifications" class="history-list">
+       <div class="empty-state">No notifications yet.</div>
+        </div>
+      </section>
         <div class="admin-layout">
           <section class="review-card"><span class="eyebrow dark-eyebrow">SUBMITTED ATTEMPTS</span><h3>Student submissions</h3>
             <div id="admin-submissions" class="history-list"><div class="empty-state">No submissions yet.</div></div>
@@ -177,6 +191,6 @@
     <footer class="footer"><span class="footer-mark">۞</span><p>Made for Qur'an revision and reflection.</p><small>Surah Al-Mulk · 67 · 30 verses</small></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js"></script>
-</body>
+  <script type="module" src="/app.js"></script>
+</body> 
 </html>

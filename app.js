@@ -1,16 +1,25 @@
-/* Surah Al-Mulk practice app — front-end prototype.
-   For production, replace local demo auth/storage with a secure backend. */
-const STORAGE_USERS = "almulk_demo_users_v2";
-const STORAGE_SESSION = "almulk_demo_session_v2";
-const STORAGE_TESTS = "almulk_demo_tests_v2";
+/* Surah Al-Mulk assessment app — Firebase Authentication + Firestore.
+   Student recordings remain in this browser's IndexedDB; cloud audio upload is not enabled. */
+import { auth, db } from "./firebase.js";
+import {
+  createUserWithEmailAndPassword, signInWithEmailAndPassword,
+  signOut, onAuthStateChanged, updateProfile
+} from "firebase/auth";
+import {
+  collection, doc, setDoc, getDoc, getDocs, query, where, orderBy,
+  onSnapshot, updateDoc, serverTimestamp
+} from "firebase/firestore";
+import { type } from "firebase/firestore/pipelines";
+
 const AUDIO_DB_NAME = "almulk_recordings";
 const AUDIO_DB_STORE = "recordings";
 const QURAN_API = "https://api.quran.com/api/v4";
 const AUDIO_BASE = "https://verses.quran.com/Alafasy/mp3/";
 const ADMIN_EMAIL = "badmuskhaleedidowu@gmail.com";
-const ADMIN_PASSWORD_HASH = "b546020ded43db2474c8b12f9019abb330b7d17ccce13ade90739c93397b9166"; // demo only
+
 
 let currentUser = null;
+let currentRole = null;
 let adminReviewAttempt = null;
 let adminRecordingUrl = null;
 let selectedSection = null;
@@ -26,6 +35,10 @@ let timerInterval = null;
 let elapsedSeconds = 0;
 let referenceAudioQueue = [];
 let referenceAudioIndex = 0;
+let stopStudentTests = null;
+let stopAdminTests = null;
+let studentTests = [];
+let adminTests = [];
 
 const sections = [
   { start: 1, end: 10, label: "Verses 1–10" },
@@ -34,31 +47,49 @@ const sections = [
 ];
 const $ = id => document.getElementById(id);
 
-function readStore(key, fallback) {
-  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
-  catch { return fallback; }
-}
-function writeStore(key, value) { localStorage.setItem(key, JSON.stringify(value)); }
+
 function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
+  return String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 function showToast(message) {
   const toast = $("toast");
+  if (!toast) return;
   toast.textContent = message;
   toast.classList.add("show");
   clearTimeout(showToast.timer);
   showToast.timer = setTimeout(() => toast.classList.remove("show"), 3200);
 }
 function setView(name) {
-  document.querySelectorAll(".view").forEach(view => view.classList.remove("active"));
+  document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
   const target = $("view-" + name);
   if (target) target.classList.add("active");
-  document.querySelectorAll(".nav-link").forEach(button => button.classList.toggle("active", button.dataset.view === name));
+  document.querySelectorAll(".nav-link").forEach(b => b.classList.toggle("active", b.dataset.view === name));
   window.scrollTo({ top: 0, behavior: "smooth" });
   if (name === "dashboard") renderDashboard();
   if (name === "history") renderHistory();
   if (name === "admin") renderAdmin();
 }
+function stopListeners() {
+  if (stopStudentTests) stopStudentTests();
+  if (stopAdminTests) stopAdminTests();
+  stopStudentTests = stopAdminTests = null;
+}
+function refreshHeader() {
+  const isAdmin = currentRole === "admin";
+  $("dashboard-nav").hidden = !currentUser || isAdmin;
+  $("history-nav").hidden = !currentUser || isAdmin;
+  $("admin-nav").hidden = !isAdmin;
+  const actions = $("header-actions");
+  if (currentUser) {
+    const greeting = isAdmin ? "Administrator" : (currentUser.displayName || currentUser.email || "Student").split(" ")[0];
+    actions.innerHTML = `<span class="user-greeting">Hi, ${escapeHtml(greeting)}</span><button class="btn btn-ghost" id="logout-button">Log out</button>`;
+    $("logout-button").addEventListener("click", logout);
+  } else {
+    actions.innerHTML = `<button class="btn btn-ghost" data-view="login">Log in</button><button class="btn btn-gold btn-small" data-view="register">Create account</button>`;
+  }
+}
+function studentName() { return currentUser?.displayName || currentUser?.email?.split("@")[0] || "Student"; }
+
 document.addEventListener("click", event => {
   const button = event.target.closest("[data-view]");
   if (!button) return;
@@ -66,121 +97,357 @@ document.addEventListener("click", event => {
   if (["dashboard", "history", "test", "result", "admin"].includes(destination) && !currentUser) {
     showToast("Please log in first."); setView("login"); return;
   }
-  if (destination === "admin" && currentUser?.role !== "admin") {
+  if (destination === "admin" && currentRole !== "admin") {
     showToast("Administrator access only."); return;
   }
-  if (currentUser?.role === "admin" && ["dashboard", "history", "test", "result"].includes(destination)) {
+  if (currentRole === "admin" && ["dashboard", "history", "test", "result"].includes(destination)) {
     showToast("Student pages are not available in the admin account."); return;
   }
   setView(destination);
-});
+ });
 
-function refreshHeader() {
-  const isAdmin = currentUser?.role === "admin";
-  $("dashboard-nav").hidden = !currentUser || isAdmin;
-  $("history-nav").hidden = !currentUser || isAdmin;
-  $("admin-nav").hidden = !isAdmin;
-  const actions = $("header-actions");
-  if (currentUser) {
-    const greeting = isAdmin ? "Administrator" : currentUser.name.split(" ")[0];
-    actions.innerHTML = `<span class="user-greeting">Hi, ${escapeHtml(greeting)}</span><button class="btn btn-ghost" id="logout-button">Log out</button>`;
-    $("logout-button").addEventListener("click", logout);
-  } else {
-    actions.innerHTML = `<button class="btn btn-ghost" data-view="login">Log in</button><button class="btn btn-gold btn-small" data-view="register">Create account</button>`;
-  }
-}
-async function hashPassword(password) {
-  if (!crypto.subtle) return password; // local-only fallback; never use this prototype for real accounts
-  const bytes = new TextEncoder().encode(password);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
-}
-function getUserTests() {
-  if (!currentUser) return [];
-  return readStore(STORAGE_TESTS, readStore("almulk_demo_tests", [])).filter(test => test.email === currentUser.email).sort((a,b) => b.createdAt - a.createdAt);
-}
-
-$("register-form").addEventListener("submit", async event => {
+ $("register-form").addEventListener("submit", async event => {
   event.preventDefault();
+
   const name = $("register-name").value.trim();
   const email = $("register-email").value.trim().toLowerCase();
   const password = $("register-password").value;
+
   if (name.length < 2) return showToast("Please enter your full name.");
   if (email === ADMIN_EMAIL) return showToast("This email is reserved for the administrator.");
-  const users = readStore(STORAGE_USERS, readStore("almulk_demo_users", []));
-  if (users.some(user => user.email === email)) return showToast("An account with this email already exists.");
-  users.push({ name, email, passwordHash: await hashPassword(password) });
-  writeStore(STORAGE_USERS, users);
-  currentUser = { name, email };
-  sessionStorage.setItem(STORAGE_SESSION, email);
-  refreshHeader(); $("register-form").reset();
-  showToast("Account created. Welcome!"); setView("dashboard");
+  if (password.length < 6) return showToast("Use a password with at least 6 characters.");
+
+  try {
+    const credential = await createUserWithEmailAndPassword(auth, email, password);
+
+    await updateProfile(credential.user, { displayName: name });
+
+    await setDoc(doc(db, "users", credential.user.uid), {
+      uid: credential.user.uid,
+      name,
+      email,
+      role: "student",
+      createdAt: serverTimestamp()
+    });
+
+    // Get the Firebase login token.
+    const token = await credential.user.getIdToken();
+
+    // Ask Netlify to assign the Supabase authenticated role.
+    const response = await fetch("/.netlify/functions/set-user-role", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || !result.success) {
+      throw new Error(result.error || "Could not update user role.");
+    }
+
+    // Refresh Firebase token to include the new role.
+    await credential.user.getIdToken(true);
+
+    $("register-form").reset();
+    showToast("Account created. Welcome!");
+
+  } catch (error) {
+    console.error("Registration or role update error:", error);
+    showToast("Account setup needs attention. Please contact the administrator.");
+  }
 });
+
+
 $("login-form").addEventListener("submit", async event => {
   event.preventDefault();
+
   const email = $("login-email").value.trim().toLowerCase();
   const password = $("login-password").value;
-  let passwordHash = null;
+
   try {
-    passwordHash = await hashPassword(password);
+    await signInWithEmailAndPassword(auth, email, password);
+
+    // Get the Firebase login token.
+    const token = await auth.currentUser.getIdToken();
+
+    // Ask Netlify to assign the Supabase authenticated role.
+    const response = await fetch("/.netlify/functions/set-user-role", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || !result.success) {
+      throw new Error(result.error || "Could not update user role.");
+    }
+
+    // Refresh the token so it contains the new role.
+    await auth.currentUser.getIdToken(true);
+
+    $("login-form").reset();
+    showToast("You are now logged in.");
+
   } catch (error) {
-    // The browser may block Web Crypto when this page is opened as a local file.
+    console.error("Login or role update error:", error);
+    showToast(
+      "Login succeeded, but account setup needs attention. Please try again later."
+    );
   }
-  const adminPasswordMatches =
-    email === ADMIN_EMAIL &&
-    (passwordHash === ADMIN_PASSWORD_HASH || password === "Khaalid@123");
-  if (adminPasswordMatches) {
-    currentUser = { name: "Administrator", email: ADMIN_EMAIL, role: "admin" };
-    sessionStorage.setItem(STORAGE_SESSION, email);
-    refreshHeader(); $("login-form").reset(); showToast("Administrator signed in."); setView("admin"); return;
-  }
-  const user = readStore(STORAGE_USERS, readStore("almulk_demo_users", [])).find(item => item.email === email && (item.passwordHash === passwordHash || item.password === password));
-  if (!user) return showToast("Email or password is incorrect.");
-  currentUser = { name: user.name, email: user.email, role: "student" };
-  sessionStorage.setItem(STORAGE_SESSION, email);
-  refreshHeader(); $("login-form").reset(); showToast("You are now logged in."); setView("dashboard");
 });
-function logout() {
-  stopReferenceAudio();
-  currentUser = null; sessionStorage.removeItem(STORAGE_SESSION); refreshHeader();
-  showToast("You have logged out."); setView("home");
+
+function firebaseMessage(error) {
+  const messages = {
+    "auth/email-already-in-use": "An account with this email already exists.",
+    "auth/invalid-email": "Please enter a valid email address.",
+    "auth/invalid-credential": "Email or password is incorrect.",
+    "auth/weak-password": "Your password must contain at least 6 characters.",
+    "auth/network-request-failed": "Network error. Check your internet connection.",
+    "permission-denied": "Firebase denied this action. Please check the Firestore security rules."
+  };
+  return messages[error?.code] || error?.message || "Something went wrong. Please try again.";
 }
+async function logout() {
+  stopReferenceAudio();
+  stopListeners();
+
+  if (stopAdminNotifications) {
+    stopAdminNotifications();
+    stopAdminNotifications = null;
+  }
+
+  if (stopStudentNotifications) {
+    stopStudentNotifications();
+    stopStudentNotifications = null;
+  }
+
+  adminNotifications = [];
+  studentNotifications = [];
+
+  try {
+    await signOut(auth);
+    setView("home");
+    showToast("You have logged out.");
+  } catch (error) {
+    showToast(firebaseMessage(error));
+  }
+}
+onAuthStateChanged(auth, async user => {
+  stopListeners();
+  currentUser = user;
+  currentRole = null;
+  if (!user) {
+    refreshHeader();
+    if (document.querySelector(".view.active")?.id !== "view-home") setView("home");
+    return;
+  }
+  try {
+    const adminSnap = await getDoc(doc(db, "admins", user.uid));
+    currentRole = adminSnap.exists() ? "admin" : "student";
+    if (currentRole === "student") {
+      const profile = await getDoc(doc(db, "users", user.uid));
+      if (!profile.exists()) {
+        await setDoc(doc(db, "users", user.uid), {
+          uid: user.uid, name: user.displayName || user.email.split("@")[0],
+          email: user.email, role: "student", createdAt: serverTimestamp()
+        });
+      }
+      listenForStudentTests();
+      listenForStudentNotifications();
+    } else {
+      listenForAdminTests();
+      listenForAdminNotifications();
+    }
+    refreshHeader();
+    const active = document.querySelector(".view.active")?.id;
+    if (currentRole === "admin") setView("admin");
+    else if (!active || ["view-home","view-login","view-register"].includes(active)) setView("dashboard");
+    else if (active === "view-admin") setView("dashboard");
+  } catch (error) {
+    currentRole = null;
+    refreshHeader();
+    showToast("Could not load your account permissions. Check Firestore rules.");
+    console.error(error);
+  }
+});
+function getTimestampMillis(value) {
+  if (value?.toMillis) return value.toMillis();
+  if (value?.toDate) return value.toDate().getTime();
+
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 0 : date.getTime();
+}
+
+function sortTestsNewestFirst(tests) {
+  return tests.sort((a, b) =>
+    getTimestampMillis(b.createdAt || b.submittedAt) -
+    getTimestampMillis(a.createdAt || a.submittedAt)
+  );
+}
+
+function listenForStudentTests() {
+  const q = query(
+    collection(db, "tests"),
+    where("uid", "==", currentUser.uid)
+  );
+
+  stopStudentTests = onSnapshot(q, snapshot => {
+    studentTests = sortTestsNewestFirst(
+      snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
+    );
+
+    if (currentAttempt) {
+      const updated = studentTests.find(t => t.id === currentAttempt.id);
+
+      if (updated) {
+        currentAttempt = updated;
+
+        if ($("view-result").classList.contains("active")) {
+          renderStudentScore(updated);
+        }
+      }
+    }
+
+    renderDashboard();
+
+    if ($("view-history").classList.contains("active")) {
+      renderHistory();
+    }
+  }, error => {
+    console.error("Student tests error:", error);
+    showToast("Could not load your test history. Check the browser console.");
+  });
+}
+function listenForAdminTests() {
+  const q = collection(db, "tests");
+
+  stopAdminTests = onSnapshot(q, snapshot => {
+    adminTests = sortTestsNewestFirst(
+      snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
+    );
+
+    renderAdmin();
+  }, error => {
+    console.error("Admin submissions error:", error);
+    showToast("Could not load student submissions. Check Firestore permissions.");
+  });
+}
+
+let adminNotifications = [];
+let studentNotifications = [];
+let stopStudentNotifications = null;
+
+function listenForStudentNotifications() {
+  if (stopStudentNotifications) {
+    stopStudentNotifications();
+  }
+
+  const q = query(
+    collection(db, "notifications"),
+    where("uid", "==", currentUser.uid)
+  );
+
+  stopStudentNotifications = onSnapshot(q, snapshot => {
+    studentNotifications = snapshot.docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => {
+        const timeA = a.createdAt?.toMillis?.() || 0;
+        const timeB = b.createdAt?.toMillis?.() || 0;
+        return timeB - timeA;
+      });
+
+    renderStudentNotifications();
+  }, error => {
+    console.error("Student notifications error:", error);
+    showToast("Could not load your notifications.");
+  });
+}
+
+function renderStudentNotifications() {
+  const container = $("student-notifications");
+  if (!container) return;
+
+  if (!studentNotifications.length) {
+    container.innerHTML =
+      '<div class="empty-state">You have no notifications yet.</div>';
+    return;
+  }
+
+  container.innerHTML = studentNotifications.map(notification => `
+    <div class="notification-item">
+      <strong>Result update</strong>
+      <p>${escapeHTML(notification.message || "Your result is ready.")}</p>
+      <small>${notification.createdAt?.toDate
+        ? notification.createdAt.toDate().toLocaleString()
+        : "Just now"}</small>
+    </div>
+  `).join("");
+}
+let stopAdminNotifications = null;
+
+function listenForAdminNotifications() {
+  const q = collection(db, "notifications");
+
+  stopAdminNotifications = onSnapshot(q, snapshot => {
+    adminNotifications = snapshot.docs
+      .map(d => ({
+        id: d.id,
+        ...d.data()
+      }))
+      .sort((a, b) => {
+        const timeA = a.createdAt?.toMillis?.() || 0;
+        const timeB = b.createdAt?.toMillis?.() || 0;
+        return timeB - timeA;
+      });
+
+    renderAdminNotifications();
+  }, error => {
+    console.error("Admin notifications error:", error);
+    showToast("Could not load admin notifications.");
+  });
+}
+
+function renderAdminNotifications() {
+  const container = $("admin-notifications");
+  if (!container) return;
+
+  if (!adminNotifications.length) {
+    container.innerHTML = "<p>No notifications yet.</p>";
+    return;
+  }
+
+  container.innerHTML = adminNotifications.map(notification => `
+    <div class="notification-item">
+      <strong>${escapeHTML(notification.studentName || "Student")}</strong>
+      <p>${escapeHTML(notification.message || "Submitted a test.")}</p>
+      <small>${notification.createdAt?.toDate
+        ? notification.createdAt.toDate().toLocaleString()
+        : "Just now"}</small>
+    </div>
+  `).join("");
+}
+
+function getUserTests() { return studentTests; }
+
 function renderDashboard() {
-  if (!currentUser || currentUser.role === "admin") return;
+  if (!currentUser || currentRole !== "student") return;
   const tests = getUserTests();
-  $("student-name").textContent = currentUser.name.split(" ")[0];
-  $("student-avatar").textContent = currentUser.name.trim().charAt(0).toUpperCase();
+  $("student-name").textContent = studentName().split(" ")[0];
+  $("student-avatar").textContent = studentName().trim().charAt(0).toUpperCase();
   $("stat-tests").textContent = tests.length;
-  $("stat-last").textContent = tests.length ? new Date(tests[0].createdAt).toLocaleDateString() : "—";
+  $("stat-last").textContent = tests.length ? displayDate(tests[0].createdAt) : "—";
   renderTestList($("dashboard-recent"), tests.slice(0, 3));
 }
-function openAudioDatabase() {
-  return new Promise((resolve, reject) => {
-    if (!window.indexedDB) return reject(new Error("IndexedDB is unavailable"));
-    const request = window.indexedDB.open(AUDIO_DB_NAME, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(AUDIO_DB_STORE);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+function displayDate(value) {
+  if (!value) return "—";
+  const date = value?.toDate ? value.toDate() : new Date(value);
+  return date.toLocaleString();
 }
-async function saveAttemptRecording(id, blob) {
-  const db = await openAudioDatabase();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(AUDIO_DB_STORE, "readwrite");
-    tx.objectStore(AUDIO_DB_STORE).put(blob, id);
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
-  });
-}
-async function getAttemptRecording(id) {
-  const db = await openAudioDatabase();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(AUDIO_DB_STORE, "readonly");
-    const request = tx.objectStore(AUDIO_DB_STORE).get(id);
-    request.onsuccess = () => { db.close(); resolve(request.result || null); };
-    request.onerror = () => { db.close(); reject(request.error); };
-  });
-}
+function seconds(value) { return Math.max(0, Number(value || 0)); }
 function renderTestList(container, tests) {
   if (!tests.length) {
     container.innerHTML = `<div class="empty-state">No test attempts yet. Start your first assessment when you're ready.</div>`;
@@ -188,15 +455,44 @@ function renderTestList(container, tests) {
   }
   container.innerHTML = tests.map(test => `
     <article class="history-item">
-      <div><strong>${escapeHtml(test.section)}</strong><small>${new Date(test.createdAt).toLocaleString()} · ${Math.floor(test.duration / 60)}m ${test.duration % 60}s recording</small>
+      <div><strong>${escapeHtml(test.section)}</strong><small>${escapeHtml(displayDate(test.createdAt))} · ${Math.floor(seconds(test.duration)/60)}m ${seconds(test.duration)%60}s recording</small>
       <div class="history-audio-actions"><button class="text-button" data-recording-action="play" data-attempt-id="${escapeHtml(test.id)}">Play recording</button><button class="text-button" data-recording-action="download" data-attempt-id="${escapeHtml(test.id)}">Download</button></div>
       <audio class="history-audio" controls hidden></audio></div>
-      <span class="history-status">${typeof test.percentage === "number" ? `${test.score}/100 (${test.percentage}%) · ${escapeHtml(test.grade || "Graded")}` : escapeHtml(test.status || "Submitted · review pending")}</span>
+      <span class="history-status">${typeof test.percentage === "number" ? `${test.score}/100 (${test.percentage}%) · ${escapeHtml(test.grade || "Graded")}` : escapeHtml(test.status || "Submitted · awaiting review")}</span>
     </article>`).join("");
 }
 function renderHistory() { renderTestList($("full-history"), getUserTests()); }
 
+function openAudioDatabase() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+    const request = indexedDB.open(AUDIO_DB_NAME, 1);
+    request.onupgradeneeded = () => { if (!request.result.objectStoreNames.contains(AUDIO_DB_STORE)) request.result.createObjectStore(AUDIO_DB_STORE); };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+async function saveAttemptRecording(id, blob) {
+  const database = await openAudioDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(AUDIO_DB_STORE, "readwrite");
+    tx.objectStore(AUDIO_DB_STORE).put(blob, id);
+    tx.oncomplete = () => { database.close(); resolve(); };
+    tx.onerror = () => { database.close(); reject(tx.error); };
+  });
+}
+async function getAttemptRecording(id) {
+  const database = await openAudioDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(AUDIO_DB_STORE, "readonly");
+    const request = tx.objectStore(AUDIO_DB_STORE).get(id);
+    request.onsuccess = () => { database.close(); resolve(request.result || null); };
+    request.onerror = () => { database.close(); reject(request.error); };
+  });
+}
+
 $("start-test").addEventListener("click", async () => {
+  if (currentRole !== "student") return;
   selectedSection = sections[Math.floor(Math.random() * sections.length)];
   stopReferenceAudio(); resetRecorder();
   $("test-range").textContent = selectedSection.label;
@@ -212,47 +508,41 @@ $("start-test").addEventListener("click", async () => {
 async function loadSelectedVerses() {
   try {
     const response = await fetch(`${QURAN_API}/verses/by_chapter/67?fields=text_uthmani&per_page=50`);
-    if (!response.ok) throw new Error(`Qur'an text service returned ${response.status}`);
+    if (!response.ok) throw new Error(`Qur'an API ${response.status}`);
     const data = await response.json();
-    const allVerses = data.verses || [];
-    sectionVerses = allVerses.filter(verse => {
-      const number = Number(String(verse.verse_key || "").split(":")[1]);
-      return number >= selectedSection.start && number <= selectedSection.end;
+    sectionVerses = (data.verses || []).filter(v => {
+      const n = Number(String(v.verse_key || "").split(":")[1]);
+      return n >= selectedSection.start && n <= selectedSection.end;
     });
-    if (sectionVerses.length !== 10 || sectionVerses.some(verse => !verse.text_uthmani)) throw new Error("The complete ten-verse text was not returned.");
+    if (sectionVerses.length !== 10 || sectionVerses.some(v => !v.text_uthmani)) throw new Error("Incomplete verses");
     $("opening-verse").textContent = sectionVerses[0].text_uthmani;
     $("play-opening").disabled = false;
-    $("test-source-status").textContent = "Text loaded. Reference audio is provided by the Mishary Alafasy audio stream.";
+    $("test-source-status").textContent = "Text loaded. Reference audio is provided by Mishary Alafasy.";
   } catch (error) {
     sectionVerses = [];
-    $("opening-verse").textContent = "Could not load the verse text. Please check your internet connection and try again.";
+    $("opening-verse").textContent = "Could not load the verse text. Check your internet connection and try again.";
     $("test-source-status").textContent = "Qur'an text could not be loaded. No test has started.";
     showToast("Unable to load Qur'an text. Please try again.");
   }
 }
-function audioUrl(verseNumber) {
-  return `${AUDIO_BASE}067${String(verseNumber).padStart(3, "0")}.mp3`;
-}
+function audioUrl(verse) { return `${AUDIO_BASE}067${String(verse).padStart(3, "0")}.mp3`; }
 function playOpeningVerse() {
   if (!selectedSection) return;
-  const audio = $("reference-audio");
-  audio.src = audioUrl(selectedSection.start);
-  audio.play().catch(() => showToast("The reference audio could not play. Check your connection or browser audio settings."));
+  $("reference-audio").src = audioUrl(selectedSection.start);
+  $("reference-audio").play().catch(() => showToast("Reference audio could not play."));
 }
 $("play-opening").addEventListener("click", playOpeningVerse);
 
 $("record-button").addEventListener("click", startRecording);
 $("stop-button").addEventListener("click", stopRecording);
 async function startRecording() {
-  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-    showToast("This browser does not support microphone recording. Try an updated Chrome browser on HTTPS or localhost."); return;
-  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return showToast("Use an updated Chrome browser on HTTPS or localhost to record.");
   try {
     activeStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
     recordedChunks = [];
-    const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(type => MediaRecorder.isTypeSupported(type));
+    const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
     mediaRecorder = new MediaRecorder(activeStream, mimeType ? { mimeType } : undefined);
-    mediaRecorder.addEventListener("dataavailable", event => { if (event.data.size) recordedChunks.push(event.data); });
+    mediaRecorder.addEventListener("dataavailable", e => { if (e.data.size) recordedChunks.push(e.data); });
     mediaRecorder.addEventListener("stop", () => {
       recordingBlob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
       if (recordingUrl) URL.revokeObjectURL(recordingUrl);
@@ -260,10 +550,10 @@ async function startRecording() {
       $("recording-playback").src = recordingUrl;
       $("recording-playback").hidden = false;
       $("submit-test").disabled = false;
-      $("recording-note").textContent = "Recording ready. Listen to it before submitting.";
+      $("recording-note").textContent = "Recording ready. Listen before submitting.";
       $("record-status").textContent = "Recording ready on this device";
       $("record-icon").textContent = "✓";
-      activeStream?.getTracks().forEach(track => track.stop()); activeStream = null;
+      activeStream?.getTracks().forEach(t => t.stop()); activeStream = null;
     });
     mediaRecorder.start();
     recordingStartedAt = Date.now(); elapsedSeconds = 0;
@@ -276,7 +566,7 @@ async function startRecording() {
 }
 function updateTimer() {
   elapsedSeconds = Math.floor((Date.now() - recordingStartedAt) / 1000);
-  $("record-timer").textContent = `${String(Math.floor(elapsedSeconds / 60)).padStart(2,"0")}:${String(elapsedSeconds % 60).padStart(2,"0")}`;
+  $("record-timer").textContent = `${String(Math.floor(elapsedSeconds/60)).padStart(2,"0")}:${String(elapsedSeconds%60).padStart(2,"0")}`;
 }
 function stopRecording() {
   if (mediaRecorder?.state === "recording") {
@@ -286,7 +576,7 @@ function stopRecording() {
 }
 function resetRecorder() {
   if (mediaRecorder?.state === "recording") mediaRecorder.stop();
-  activeStream?.getTracks().forEach(track => track.stop()); activeStream = null;
+  activeStream?.getTracks().forEach(t => t.stop()); activeStream = null;
   clearInterval(timerInterval);
   if (recordingUrl) URL.revokeObjectURL(recordingUrl);
   mediaRecorder = null; recordedChunks = []; recordingBlob = null; recordingUrl = null; elapsedSeconds = 0;
@@ -296,22 +586,47 @@ function resetRecorder() {
 }
 
 $("submit-test").addEventListener("click", async () => {
-  if (!recordingBlob || !selectedSection || !currentUser || sectionVerses.length !== 10) return;
+  if (!recordingBlob || !selectedSection || currentRole !== "student" || sectionVerses.length !== 10) return;
+  $("submit-test").disabled = true;
+  const id = crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const attempt = {
-    id: crypto.randomUUID?.() || String(Date.now()), email: currentUser.email,
+    uid: currentUser.uid, email: currentUser.email, studentName: studentName(),
     section: selectedSection.label, startVerse: selectedSection.start, endVerse: selectedSection.end,
-    duration: elapsedSeconds, createdAt: Date.now(), status: "Submitted · awaiting qualified review"
+    duration: elapsedSeconds, createdAt: Date.now(), status: "Submitted · awaiting admin review",
+    score: null, maxScore: 100, percentage: null, grade: null, ratings: []
   };
-  const tests = readStore(STORAGE_TESTS, []); tests.push(attempt); writeStore(STORAGE_TESTS, tests);
-  try { await saveAttemptRecording(attempt.id, recordingBlob); }
-  catch { showToast("Attempt saved, but this browser could not keep the audio file. Download it before leaving this page."); }
-  currentAttempt = attempt;
-  $("result-range").textContent = selectedSection.label;
-  $("result-date").textContent = new Date(attempt.createdAt).toLocaleString();
-  $("result-duration").textContent = `${Math.floor(elapsedSeconds / 60)}m ${elapsedSeconds % 60}s`;
-  renderStudentScore(attempt);
-  renderReviewVerses();
-  setView("result");
+  try {
+    await saveAttemptRecording(id, recordingBlob);
+    await setDoc(doc(db, "tests", id), { ...attempt, createdAt: serverTimestamp(), submittedAt: serverTimestamp() });
+
+  try {
+  await setDoc(doc(db, "notifications", `${id}_submitted`), {
+    type: "test_submitted",
+    uid: currentUser.uid,
+    studentName: currentUser.displayName || currentUser.email,
+    email: currentUser.email,
+    testId: id,
+    message: `${currentUser.displayName || currentUser.email} submitted a Surah Al-Mulk recitation test.`,
+    read: false,
+    createdAt: serverTimestamp()
+  });
+  } catch (notificationError) {
+  console.error("Admin notification could not be saved:", notificationError);
+  }
+
+    currentAttempt = { id, ...attempt };
+    $("result-range").textContent = selectedSection.label;
+    $("result-date").textContent = new Date().toLocaleString();
+    $("result-duration").textContent = `${Math.floor(elapsedSeconds/60)}m ${elapsedSeconds%60}s`;
+    renderStudentScore(currentAttempt);
+    renderReviewVerses();
+    setView("result");
+    showToast("Your submission has been saved.");
+  } catch (error) {
+    $("submit-test").disabled = false;
+    console.error(error);
+    showToast("Could not submit your test. Check your internet connection and Firestore rules.");
+  }
 });
 
 function renderStudentScore(attempt) {
@@ -323,9 +638,8 @@ function renderStudentScore(attempt) {
     : "Your score will appear here as soon as the administrator saves your verse-by-verse marks.";
 }
 function renderReviewVerses() {
-  $("review-verses").innerHTML = sectionVerses.map((verse, index) => `
-    <div class="review-verse"><span>${selectedSection.start + index}</span><p lang="ar" dir="rtl">${escapeHtml(verse.text_uthmani)}</p></div>`).join("");
-  referenceAudioQueue = Array.from({ length: 10 }, (_, index) => selectedSection.start + index);
+  $("review-verses").innerHTML = sectionVerses.map((v, i) => `<div class="review-verse"><span>${selectedSection.start+i}</span><p lang="ar" dir="rtl">${escapeHtml(v.text_uthmani)}</p></div>`).join("");
+  referenceAudioQueue = Array.from({ length: 10 }, (_, i) => selectedSection.start + i);
   referenceAudioIndex = 0;
   $("reference-track-label").textContent = `Ready · Verses ${selectedSection.start}–${selectedSection.end}`;
 }
@@ -338,73 +652,75 @@ function playReferenceTrack(index = 0) {
   if (!referenceAudioQueue.length) return;
   referenceAudioIndex = Math.max(0, Math.min(index, referenceAudioQueue.length - 1));
   const verse = referenceAudioQueue[referenceAudioIndex];
-  const audio = $("reference-audio");
-  audio.src = audioUrl(verse);
-  $("reference-track-label").textContent = `Playing verse ${verse} of 30 · ${referenceAudioIndex + 1}/10`;
-  audio.play().catch(() => showToast("Reference audio could not play. Check your internet connection."));
+  $("reference-audio").src = audioUrl(verse);
+  $("reference-track-label").textContent = `Playing verse ${verse} of 30 · ${referenceAudioIndex+1}/10`;
+  $("reference-audio").play().catch(() => showToast("Reference audio could not play."));
 }
 $("play-full-section").addEventListener("click", () => playReferenceTrack(0));
 $("stop-full-section").addEventListener("click", () => {
   $("reference-audio").pause(); $("reference-track-label").textContent = "Playback paused";
 });
 $("reference-audio").addEventListener("ended", () => {
-  if (referenceAudioIndex < referenceAudioQueue.length - 1) playReferenceTrack(referenceAudioIndex + 1);
+  if (referenceAudioIndex < referenceAudioQueue.length-1) playReferenceTrack(referenceAudioIndex+1);
   else $("reference-track-label").textContent = "Complete section finished";
 });
 $("download-recording").addEventListener("click", () => {
   if (!recordingBlob) return showToast("This recording is no longer available in this page session.");
-  const url = URL.createObjectURL(recordingBlob);
-  const link = document.createElement("a");
-  link.href = url; link.download = `surah-al-mulk-${selectedSection.start}-${selectedSection.end}-${Date.now()}.webm`;
-  document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+  downloadBlob(recordingBlob, `surah-al-mulk-${selectedSection?.start || 0}-${selectedSection?.end || 0}.webm`);
 });
-
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 document.addEventListener("click", async event => {
   const action = event.target.closest("[data-recording-action]");
   if (!action) return;
-  const id = action.dataset.attemptId;
+
   try {
-    const blob = await getAttemptRecording(id);
-    if (!blob) return showToast("This recording is not stored in this browser.");
-    const url = URL.createObjectURL(blob);
-    if (action.dataset.recordingAction === "download") {
-      const link = document.createElement("a"); link.href = url; link.download = `surah-al-mulk-attempt-${id}.webm`;
-      document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } else {
+    const blob = await getAttemptRecording(action.dataset.attemptId);
+    if (!blob) return showToast("This recording is stored only in the browser where it was recorded.");
+    if (action.dataset.recordingAction === "download") downloadBlob(blob, `surah-al-mulk-attempt-${action.dataset.attemptId}.webm`);
+    else {
       const row = action.closest(".history-item");
       const player = row.querySelector(".history-audio");
       if (player.dataset.objectUrl) URL.revokeObjectURL(player.dataset.objectUrl);
-      player.dataset.objectUrl = url; player.src = url; player.hidden = false; player.play();
+      player.dataset.objectUrl = URL.createObjectURL(blob);
+      player.src = player.dataset.objectUrl; player.hidden = false; player.play();
     }
-  } catch { showToast("Could not open the saved recording in this browser."); }
+  } catch { showToast("Could not open the saved recording."); }
 });
 
 function renderAdmin() {
-  if (currentUser?.role !== "admin") return;
-  const tests = readStore(STORAGE_TESTS, []).slice().sort((a,b) => b.createdAt - a.createdAt);
+  if (currentRole !== "admin") return;
   const container = $("admin-submissions");
-  if (!tests.length) {
-    container.innerHTML = `<div class="empty-state">No student submissions yet. Submissions from this browser will appear here.</div>`;
+  if (!adminTests.length) {
+    container.innerHTML = `<div class="empty-state">No student submissions yet.</div>`;
     return;
   }
-  container.innerHTML = tests.map(test => `
+  container.innerHTML = adminTests.map(test => `
     <article class="history-item">
       <div><strong>${escapeHtml(test.section || "Surah Al-Mulk")}</strong>
-      <small>${escapeHtml(test.email)} · ${new Date(test.createdAt).toLocaleString()}</small>
-      <small>${Math.floor((test.duration || 0)/60)}m ${(test.duration || 0)%60}s recording</small></div>
+      <small>${escapeHtml(test.studentName || test.email || "Student")} · ${escapeHtml(test.email || "")}</small>
+      <small>${escapeHtml(displayDate(test.createdAt))} · ${Math.floor(seconds(test.duration)/60)}m ${seconds(test.duration)%60}s</small></div>
       <div><span class="history-status">${typeof test.percentage === "number" ? `${test.score}/100 · ${escapeHtml(test.grade || "Graded")}` : "Awaiting review"}</span>
       <button class="text-button" type="button" data-admin-review="${escapeHtml(test.id)}">Review / grade</button></div>
     </article>`).join("");
 }
+$("admin-submissions").addEventListener("click", event => {
+  const button = event.target.closest("[data-admin-review]");
+  if (button) openAdminAttempt(button.dataset.adminReview);
+});
 async function openAdminAttempt(id) {
-  if (currentUser?.role !== "admin") return;
-  const attempt = readStore(STORAGE_TESTS, []).find(item => item.id === id);
+  if (currentRole !== "admin") return;
+  const attempt = adminTests.find(t => t.id === id);
   if (!attempt) return showToast("That submission could not be found.");
   adminReviewAttempt = attempt;
   $("admin-review-title").textContent = `${attempt.section} · ${attempt.email}`;
-  $("admin-review-meta").textContent = new Date(attempt.createdAt).toLocaleString() + " · Listen to the recording, then mark each verse from 0 to 10.";
+  $("admin-review-meta").textContent = `${displayDate(attempt.createdAt)} · Listen to the student's recording, then mark each verse from 0 to 10.`;
   const saved = Array.isArray(attempt.ratings) && attempt.ratings.length === 10 ? attempt.ratings : Array(10).fill("");
-  $("admin-verse-grades").innerHTML = Array.from({length:10}, (_,i) => `
+  $("admin-verse-grades").innerHTML = Array.from({length:10}, (_, i) => `
     <div class="admin-grade-row"><label for="admin-verse-${i}">Verse ${Number(attempt.startVerse || 1)+i}</label>
     <input id="admin-verse-${i}" class="admin-verse-score" type="number" min="0" max="10" step="1" inputmode="numeric" value="${saved[i] === "" ? "" : Number(saved[i])}"></div>`).join("");
   $("admin-save-grade").disabled = false;
@@ -416,8 +732,8 @@ async function openAdminAttempt(id) {
   try {
     const blob = await getAttemptRecording(id);
     if (blob) { adminRecordingUrl = URL.createObjectURL(blob); player.src = adminRecordingUrl; player.hidden = false; }
-    else showToast("Recording not found in this browser. Attempt details are still available.");
-  } catch { showToast("Could not load the recording from this browser."); }
+    else showToast("Recording is not available on this device. The submission and grading form are available.");
+  } catch { showToast("Could not load this device's recording."); }
 }
 function updateAdminLiveScore() {
   const inputs = [...document.querySelectorAll(".admin-verse-score")];
@@ -425,44 +741,46 @@ function updateAdminLiveScore() {
   let total = 0, complete = true;
   inputs.forEach(input => {
     if (input.value.trim() === "") { complete = false; return; }
-    const value = Number(input.value);
-    if (!Number.isInteger(value) || value < 0 || value > 10) { complete = false; return; }
-    total += value;
+    const n = Number(input.value);
+    if (!Number.isInteger(n) || n < 0 || n > 10) { complete = false; return; }
+    total += n;
   });
   $("admin-live-score").textContent = `Score: ${total} / 100${complete ? ` (${total}%)` : " · complete all 10 marks"}`;
 }
-$("admin-submissions").addEventListener("click", event => {
-  const button = event.target.closest("[data-admin-review]");
-  if (button) openAdminAttempt(button.dataset.adminReview);
-});
-$("admin-save-grade").addEventListener("click", () => {
-  if (currentUser?.role !== "admin" || !adminReviewAttempt) return;
+$("admin-save-grade").addEventListener("click", async () => {
+  if (currentRole !== "admin" || !adminReviewAttempt) return;
   const inputs = [...document.querySelectorAll(".admin-verse-score")];
-  if (inputs.length !== 10 || inputs.some(input => input.value.trim() === "" || !Number.isInteger(Number(input.value)) || Number(input.value) < 0 || Number(input.value) > 10))
+  if (inputs.length !== 10 || inputs.some(i => i.value.trim() === "" || !Number.isInteger(Number(i.value)) || Number(i.value) < 0 || Number(i.value) > 10))
     return showToast("Enter a whole-number score from 0 to 10 for all ten verses.");
-  const ratings = inputs.map(input => Number(input.value));
-  const score = ratings.reduce((sum,value) => sum+value,0);
+  const ratings = inputs.map(i => Number(i.value));
+  const score = ratings.reduce((sum, n) => sum+n, 0);
   const grade = score >= 90 ? "A · Mastered" : score >= 75 ? "B · Strong" : score >= 60 ? "C · Needs Revision" : "D · Re-practice Section";
-  const tests = readStore(STORAGE_TESTS, []);
-  const index = tests.findIndex(item => item.id === adminReviewAttempt.id);
-  if (index < 0) return showToast("Submission no longer exists.");
-  tests[index] = {...tests[index], ratings, score, maxScore:100, percentage:score, grade, status:"Graded · visible to student", gradedAt:Date.now()};
-  writeStore(STORAGE_TESTS, tests);
-  adminReviewAttempt = tests[index];
-  renderAdmin();
-  $("admin-review-meta").textContent = "Grades saved and visible to the student.";
-  showToast("Grades saved. The student can now see the score.");
-});
-$("admin-submissions").addEventListener("click", event => {
-  const button = event.target.closest("[data-admin-review]");
-  if (button) openAdminAttempt(button.dataset.adminReview);
+  $("admin-save-grade").disabled = true;
+  try {
+    await updateDoc(doc(db, "tests", adminReviewAttempt.id), {
+      ratings, score, maxScore: 100, percentage: score, grade,
+      status: "Graded · visible to student", gradedAt: serverTimestamp()
+    });
+    try {
+  await setDoc(doc(db, "notifications", `${adminReviewAttempt.id}_result_ready`), {
+    type: "result_ready",
+    uid: adminReviewAttempt.uid,
+    studentName: adminReviewAttempt.studentName || "Student",
+    email: adminReviewAttempt.email,
+    testId: adminReviewAttempt.id,
+    message: `Your Surah Al-Mulk test has been graded. Your score is ${score}/100 (${score}%). Grade: ${grade}.`,
+    read: false,
+    createdAt: serverTimestamp()
+  });
+} catch (notificationError) {
+  console.error("Student result notification could not be saved:", notificationError);
+}
+    $("admin-review-meta").textContent = "Grades saved and synced. The student can now see the result.";
+    showToast("Grades saved. The student's result has updated.");
+  } catch (error) {
+    console.error(error);
+    showToast("Could not save grades. Check administrator permissions and Firestore rules.");
+  } finally { $("admin-save-grade").disabled = false; }
 });
 
-function restoreSession() {
-  const email = sessionStorage.getItem(STORAGE_SESSION) || sessionStorage.getItem("almulk_demo_session");
-  if (!email) return;
-  const user = readStore(STORAGE_USERS, readStore("almulk_demo_users", [])).find(item => item.email === email);
-  if (email.toLowerCase() === ADMIN_EMAIL) currentUser = { name: "Administrator", email: ADMIN_EMAIL, role: "admin" };
-  else if (user) currentUser = { name: user.name, email: user.email, role: "student" };
-}
-restoreSession(); refreshHeader();
+refreshHeader();
