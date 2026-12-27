@@ -1,6 +1,7 @@
 /* Surah Al-Mulk assessment app — Firebase Authentication + Firestore.
-   Student recordings remain in this browser's IndexedDB; cloud audio upload is not enabled. */
+   Student recordings are uploaded to private Supabase Storage and cached in IndexedDB. */
 import { auth, db } from "./firebase.js";
+import { supabase } from "./supabase.js";
 import {
   createUserWithEmailAndPassword, signInWithEmailAndPassword,
   signOut, onAuthStateChanged, updateProfile
@@ -9,7 +10,7 @@ import {
   collection, doc, setDoc, getDoc, getDocs, query, where, orderBy,
   onSnapshot, updateDoc, serverTimestamp
 } from "firebase/firestore";
-import { type } from "firebase/firestore/pipelines";
+ 
 
 const AUDIO_DB_NAME = "almulk_recordings";
 const AUDIO_DB_STORE = "recordings";
@@ -491,6 +492,39 @@ async function getAttemptRecording(id) {
   });
 }
 
+// Upload each student's recording to the private Supabase Storage bucket.
+async function uploadAttemptRecording(id, blob) {
+  if (!currentUser) throw new Error("Student is not logged in.");
+  if (!blob || !blob.size) throw new Error("The recording is empty.");
+  const isMp4 = /mp4|m4a/i.test(blob.type || "");
+  const extension = isMp4 ? "mp4" : "webm";
+  const filePath = `${currentUser.uid}/${id}.${extension}`;
+  const { data, error } = await supabase.storage
+    .from("student-recordings")
+    .upload(filePath, blob, {
+      contentType: blob.type || (isMp4 ? "audio/mp4" : "audio/webm"),
+      upsert: false
+    });
+  if (error) {
+    console.error("Supabase recording upload failed:", error);
+    throw error;
+  }
+  return data.path || filePath;
+}
+
+// Prefer the cloud copy so recordings can be opened on another device.
+// Fall back to this browser's IndexedDB for older submissions.
+async function getRecordingForAttempt(attempt) {
+  if (attempt?.recordingPath) {
+    const { data, error } = await supabase.storage
+      .from("student-recordings")
+      .download(attempt.recordingPath);
+    if (!error && data) return data;
+    console.error("Cloud recording download failed:", error);
+  }
+  return attempt?.id ? getAttemptRecording(attempt.id) : null;
+}
+
 $("start-test").addEventListener("click", async () => {
   if (currentRole !== "student") return;
   selectedSection = sections[Math.floor(Math.random() * sections.length)];
@@ -596,8 +630,16 @@ $("submit-test").addEventListener("click", async () => {
     score: null, maxScore: 100, percentage: null, grade: null, ratings: []
   };
   try {
+    // Keep a local backup, then upload the recording before creating the test record.
     await saveAttemptRecording(id, recordingBlob);
-    await setDoc(doc(db, "tests", id), { ...attempt, createdAt: serverTimestamp(), submittedAt: serverTimestamp() });
+    const recordingPath = await uploadAttemptRecording(id, recordingBlob);
+    await setDoc(doc(db, "tests", id), {
+      ...attempt,
+      recordingPath,
+      recordingContentType: recordingBlob.type || "audio/webm",
+      createdAt: serverTimestamp(),
+      submittedAt: serverTimestamp()
+    });
 
   try {
   await setDoc(doc(db, "notifications", `${id}_submitted`), {
@@ -679,8 +721,9 @@ document.addEventListener("click", async event => {
   if (!action) return;
 
   try {
-    const blob = await getAttemptRecording(action.dataset.attemptId);
-    if (!blob) return showToast("This recording is stored only in the browser where it was recorded.");
+    const attempt = studentTests.find(test => test.id === action.dataset.attemptId);
+    const blob = await getRecordingForAttempt(attempt || { id: action.dataset.attemptId });
+    if (!blob) return showToast("The recording could not be found in cloud storage or on this device.");
     if (action.dataset.recordingAction === "download") downloadBlob(blob, `surah-al-mulk-attempt-${action.dataset.attemptId}.webm`);
     else {
       const row = action.closest(".history-item");
@@ -730,10 +773,13 @@ async function openAdminAttempt(id) {
   if (adminRecordingUrl) URL.revokeObjectURL(adminRecordingUrl);
   player.hidden = true; player.removeAttribute("src");
   try {
-    const blob = await getAttemptRecording(id);
+    const blob = await getRecordingForAttempt(attempt);
     if (blob) { adminRecordingUrl = URL.createObjectURL(blob); player.src = adminRecordingUrl; player.hidden = false; }
-    else showToast("Recording is not available on this device. The submission and grading form are available.");
-  } catch { showToast("Could not load this device's recording."); }
+    else showToast("The recording could not be found in cloud storage or on this device. The grading form is still available.");
+  } catch (error) {
+    console.error("Could not load student recording:", error);
+    showToast("Could not load the recording. Check Supabase Storage access policies.");
+  }
 }
 function updateAdminLiveScore() {
   const inputs = [...document.querySelectorAll(".admin-verse-score")];
