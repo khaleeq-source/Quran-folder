@@ -1,5 +1,5 @@
 
-const admin = require("firebase-admin");
+import admin from "firebase-admin";
 
 if (!admin.apps.length) {
   const serviceAccount = JSON.parse(
@@ -11,7 +11,7 @@ if (!admin.apps.length) {
   });
 }
 
-exports.handler = async (event) => {
+export const handler = async (event) => {
   if (event.httpMethod !== "POST") {
     return {
       statusCode: 405,
