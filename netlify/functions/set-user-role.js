@@ -1,13 +1,18 @@
+import { initializeApp, cert, getApps } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore } from "firebase-admin/firestore";
 
-import admin from "firebase-admin";
+if (!getApps().length) {
+  const serviceAccountText = process.env.FIREBASE_SERVICE_ACCOUNT;
 
-if (!admin.apps.length) {
-  const serviceAccount = JSON.parse(
-    process.env.FIREBASE_SERVICE_ACCOUNT
-  );
+  if (!serviceAccountText) {
+    throw new Error("FIREBASE_SERVICE_ACCOUNT is missing.");
+  }
 
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount),
+  const serviceAccount = JSON.parse(serviceAccountText);
+
+  initializeApp({
+    credential: cert(serviceAccount),
   });
 }
 
@@ -32,13 +37,15 @@ export const handler = async (event) => {
       };
     }
 
-    const decoded = await admin.auth().verifyIdToken(token);
+    const auth = getAuth();
+    const db = getFirestore();
+
+    const decoded = await auth.verifyIdToken(token);
     const uid = decoded.uid;
 
-    const userRecord = await admin.auth().getUser(uid);
+    const userRecord = await auth.getUser(uid);
 
-    const adminRecord = await admin
-      .firestore()
+    const adminRecord = await db
       .collection("admins")
       .doc(uid)
       .get();
@@ -47,8 +54,8 @@ export const handler = async (event) => {
       adminRecord.exists &&
       adminRecord.data().enabled === true;
 
-    await admin.auth().setCustomUserClaims(uid, {
-      ...userRecord.customClaims,
+    await auth.setCustomUserClaims(uid, {
+      ...(userRecord.customClaims || {}),
       role: "authenticated",
       is_admin: isAdmin,
     });
