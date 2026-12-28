@@ -2,7 +2,7 @@ import { createClient } from "@supabase/supabase-js";
 import { auth } from "./firebase.js";
 
 const supabaseUrl = "https://pxeoysjwfezfxrqtnwuu.supabase.co";
-const supabaseKey = "YOUR_EXISTING_SUPABASE_PUBLISHABLE_KEY";
+const supabaseKey = "sb_publishable_GR2-Rya6Qx5JdxnsLJ9Lqg_9CMMV4--";
 
 export const supabase = createClient(
   supabaseUrl,
