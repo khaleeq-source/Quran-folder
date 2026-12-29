@@ -165,6 +165,11 @@ document.addEventListener("click", event => {
       createdAt: serverTimestamp()
     });
 
+   await sendPushNotification(
+  "new_registration",
+  "",
+  credential.user.uid
+);
     // Get the Firebase login token.
     const token = await credential.user.getIdToken();
 

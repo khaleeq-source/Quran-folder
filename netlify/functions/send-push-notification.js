@@ -1,7 +1,7 @@
 
 import { initializeApp, cert, getApps } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
-import { getFirestore } from "firebase-admin/firestore";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 
 if (!getApps().length) {
@@ -40,28 +40,94 @@ export const handler = async (event) => {
 
     const { type, testId, uid } = JSON.parse(event.body || "{}");
 
-    if (!testId || !["test_submitted", "result_ready"].includes(type)) {
-      return {
-        statusCode: 400,
-        body: JSON.stringify({ error: "Invalid notification request" }),
-      };
-    }
-
-    const testDoc = await db.collection("tests").doc(testId).get();
-
-    if (!testDoc.exists) {
-      return {
-        statusCode: 404,
-        body: JSON.stringify({ error: "Test not found" }),
-      };
-    }
-
-    const test = testDoc.data();
     let recipientTokens = [];
     let title = "";
     let body = "";
 
-    if (type === "test_submitted") {
+    // NEW ACCOUNT REGISTRATION
+    if (type === "new_registration") {
+      if (!uid || decoded.uid !== uid) {
+        return {
+          statusCode: 403,
+          body: JSON.stringify({ error: "Not authorized" }),
+        };
+      }
+
+      const userRef = db.collection("users").doc(uid);
+      let newUser;
+
+      const alreadyNotified = await db.runTransaction(async (transaction) => {
+        const userDoc = await transaction.get(userRef);
+
+        if (!userDoc.exists) return true;
+
+        const userData = userDoc.data();
+        const createdAt = userData.createdAt?.toDate?.();
+
+        if (
+          !createdAt ||
+          Date.now() - createdAt.getTime() > 10 * 60 * 1000 ||
+          userData.registrationPushSent === true
+        ) {
+          return true;
+        }
+
+        newUser = userData;
+
+        transaction.update(userRef, {
+          registrationPushSent: true,
+          registrationPushSentAt: FieldValue.serverTimestamp()
+        });
+
+        return false;
+      });
+
+      if (alreadyNotified) {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({ success: true, sent: 0 }),
+        };
+      }
+
+      const admins = await db.collection("admins").get();
+
+      for (const admin of admins.docs) {
+        if (admin.data().enabled !== true) continue;
+
+        const tokenDoc = await db
+          .collection("pushTokens")
+          .doc(admin.id)
+          .get();
+
+        if (tokenDoc.exists && tokenDoc.data().token) {
+          recipientTokens.push(tokenDoc.data().token);
+        }
+      }
+
+      title = "New account registration";
+      body = `${newUser.name || "A new user"} (${newUser.email || "No email"}) has registered on Surah Al-Mulk Test.`;
+    }
+
+    // STUDENT SUBMITTED A TEST
+    else if (type === "test_submitted") {
+      if (!testId) {
+        return {
+          statusCode: 400,
+          body: JSON.stringify({ error: "Missing test ID" }),
+        };
+      }
+
+      const testDoc = await db.collection("tests").doc(testId).get();
+
+      if (!testDoc.exists) {
+        return {
+          statusCode: 404,
+          body: JSON.stringify({ error: "Test not found" }),
+        };
+      }
+
+      const test = testDoc.data();
+
       if (
         test.uid !== decoded.uid ||
         test.status !== "Submitted · awaiting admin review"
@@ -91,7 +157,26 @@ export const handler = async (event) => {
       body = `${test.studentName || "A student"} has submitted a test for grading.`;
     }
 
-    if (type === "result_ready") {
+    // ADMIN GRADED A TEST
+    else if (type === "result_ready") {
+      if (!testId || !uid) {
+        return {
+          statusCode: 400,
+          body: JSON.stringify({ error: "Missing test ID or student ID" }),
+        };
+      }
+
+      const testDoc = await db.collection("tests").doc(testId).get();
+
+      if (!testDoc.exists) {
+        return {
+          statusCode: 404,
+          body: JSON.stringify({ error: "Test not found" }),
+        };
+      }
+
+      const test = testDoc.data();
+
       const adminDoc = await db
         .collection("admins")
         .doc(decoded.uid)
@@ -122,6 +207,13 @@ export const handler = async (event) => {
       body = `Your test has been graded. Your score is ${test.score}/100.`;
     }
 
+    else {
+      return {
+        statusCode: 400,
+        body: JSON.stringify({ error: "Invalid notification type" }),
+      };
+    }
+
     if (recipientTokens.length > 0) {
       await getMessaging().sendEachForMulticast({
         tokens: [...new Set(recipientTokens)],
@@ -141,6 +233,7 @@ export const handler = async (event) => {
         sent: recipientTokens.length,
       }),
     };
+
   } catch (error) {
     console.error("Push notification error:", error);
 
