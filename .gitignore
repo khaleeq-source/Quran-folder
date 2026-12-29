@@ -6,3 +6,5 @@ dist/
 serviceAccountKey.json
 *service-account*.json
 firebase-adminsdk-*.json
+# Local Netlify folder
+.netlify

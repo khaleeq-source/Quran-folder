@@ -102,6 +102,7 @@ async function sendPushNotification(type, testId, uid = "") {
   try {
     const token = await auth.currentUser.getIdToken();
 
+    
     const response = await fetch(
       "/.netlify/functions/send-push-notification",
       {
@@ -170,6 +171,7 @@ document.addEventListener("click", event => {
   "",
   credential.user.uid
 );
+console.log("Registration notification request completed.");
     // Get the Firebase login token.
     const token = await credential.user.getIdToken();
 
