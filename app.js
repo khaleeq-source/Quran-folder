@@ -155,7 +155,7 @@ document.addEventListener("click", event => {
     showToast("Account created. Welcome!");
 
   } catch (error) {
-    console.error("Registration or role update error:", error);
+    console.error(error);
     showToast("Account setup needs attention. Please contact the administrator.");
   }
 });
@@ -194,7 +194,7 @@ $("login-form").addEventListener("submit", async event => {
     showToast("You are now logged in.");
 
   } catch (error) {
-    console.error("Login or role update error:", error);
+    console.error(error);
     showToast(
       "Login succeeded, but account setup needs attention. Please try again later."
     );
