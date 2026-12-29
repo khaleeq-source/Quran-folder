@@ -12,6 +12,7 @@ export async function enablePushNotifications() {
     }
 
     const permission = await Notification.requestPermission();
+    console.log("Notification permission:", permission);
 
     if (permission !== "granted") {
       console.log("Notification permission was not granted.");
