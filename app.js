@@ -2,6 +2,7 @@
    Student recordings are uploaded to private Supabase Storage and cached in IndexedDB. */
 import { auth, db } from "./firebase.js";
 import { supabase } from "./supabase.js";
+import { enablePushNotifications } from "./push-notifications.js";
 import {
   createUserWithEmailAndPassword, signInWithEmailAndPassword,
   signOut, onAuthStateChanged, updateProfile
@@ -87,6 +88,31 @@ function refreshHeader() {
     $("logout-button").addEventListener("click", logout);
   } else {
     actions.innerHTML = `<button class="btn btn-ghost" data-view="login">Log in</button><button class="btn btn-gold btn-small" data-view="register">Create account</button>`;
+  }
+}
+async function sendPushNotification(type, testId, uid = "") {
+  try {
+    const token = await auth.currentUser.getIdToken();
+
+    const response = await fetch(
+      "/.netlify/functions/send-push-notification",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ type, testId, uid })
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error("Push notification request failed.");
+    }
+
+    return await response.json();
+  } catch (error) {
+    console.error("Push notification error:", error);
   }
 }
 function studentName() { return currentUser?.displayName || currentUser?.email?.split("@")[0] || "Student"; }
@@ -656,6 +682,7 @@ $("submit-test").addEventListener("click", async () => {
   console.error("Admin notification could not be saved:", notificationError);
   }
 
+  await sendPushNotification("test_submitted", id);
     currentAttempt = { id, ...attempt };
     $("result-range").textContent = selectedSection.label;
     $("result-date").textContent = new Date().toLocaleString();
@@ -821,6 +848,11 @@ $("admin-save-grade").addEventListener("click", async () => {
 } catch (notificationError) {
   console.error("Student result notification could not be saved:", notificationError);
 }
+await sendPushNotification(
+  "result_ready",
+  adminReviewAttempt.id,
+  adminReviewAttempt.uid
+);
     $("admin-review-meta").textContent = "Grades saved and synced. The student can now see the result.";
     showToast("Grades saved. The student's result has updated.");
   } catch (error) {
@@ -830,3 +862,6 @@ $("admin-save-grade").addEventListener("click", async () => {
 });
 
 refreshHeader();
+document.querySelectorAll(".enable-push-button").forEach(button => {
+  button.addEventListener("click", enablePushNotifications);
+});
