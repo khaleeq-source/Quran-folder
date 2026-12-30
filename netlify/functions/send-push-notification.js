@@ -79,6 +79,15 @@ export const handler = async (event) => {
           registrationPushSentAt: FieldValue.serverTimestamp()
         });
 
+        // Show the new registration in the admin's Notifications list.
+        transaction.set(db.collection("notifications").doc(`${uid}_registered`), {
+          type: "new_registration",
+          newUserId: uid,
+          studentName: userData.name || "New user",
+          message: `New account registered (${userData.email || "no email"}).`,
+          createdAt: FieldValue.serverTimestamp()
+        });
+
         return false;
       });
 
